@@ -1,0 +1,14 @@
+{
+  "name": "convoy-analytics",
+  "title": "Convoy Fleet Analytics",
+  "route": "/apps/convoy-analytics",
+  "description": "Schema-tailored analytics scaffold generated from the live CONVOY schema.",
+  "template": "exasol-analytics",
+  "data_sources": {
+    "primary": {
+      "kind": "exasol",
+      "profile": "convoy",
+      "auth_mode": "local_direct"
+    }
+  }
+}

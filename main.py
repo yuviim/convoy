@@ -7,6 +7,7 @@ import os
 import sys
 import time
 import uuid
+from datetime import datetime
 
 import pyexasol
 from fastapi import FastAPI, Query
@@ -93,7 +94,28 @@ def get_predictions(
     # pass both to get predictions for an arbitrary hour/day -- used by
     # the frontend to compare against a real past hour, since the model
     # itself doesn't vary within an hour.
-    return predict_current_demand(hour_of_day=hour_of_day, day_of_week=day_of_week)
+    is_live_poll = hour_of_day is None and day_of_week is None
+    predictions = predict_current_demand(hour_of_day=hour_of_day, day_of_week=day_of_week)
+
+    if is_live_poll:
+        # Only log genuine "right now" polls -- logging the frontend's
+        # explicit past-hour comparison calls too would pollute the
+        # dashboard's demand-forecast history with synthetic backfill.
+        now = datetime.now()
+        conn = get_conn()
+        zone_ids = dict(conn.execute("SELECT ZONE_NAME, ZONE_ID FROM CONVOY.ZONES").fetchall())
+        conn.import_from_iterable(
+            [
+                (zone_ids[zone], score, now.hour, now.weekday())
+                for zone, score in predictions.items()
+                if zone in zone_ids
+            ],
+            ("CONVOY", "DEMAND_PREDICTIONS"),
+            import_params={"columns": ["ZONE_ID", "PREDICTED_RIDES", "HOUR_OF_DAY", "DAY_OF_WEEK"]},
+        )
+        conn.close()
+
+    return predictions
 
 
 @app.post("/disrupt", response_model=DisruptResponse)
@@ -136,6 +158,12 @@ def disrupt(req: DisruptRequest):
             ("CONVOY", "ASSIGNMENTS"),
             import_params={"columns": ["RUN_ID", "VEHICLE_ID", "ASSIGNED_ZONE_ID", "NEW_LAT", "NEW_LON"]},
         )
+
+    conn.import_from_iterable(
+        [(run_id, req.closed_zone_id, len(assignments), elapsed)],
+        ("CONVOY", "RUNS"),
+        import_params={"columns": ["RUN_ID", "CLOSED_ZONE_ID", "VEHICLES_REROUTED", "RECOMPUTE_SECONDS"]},
+    )
 
     conn.close()
 
