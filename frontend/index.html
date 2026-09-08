@@ -1,0 +1,1166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Convoy — Fleet Re-optimization</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  :root {
+    --bg: #f3f5f9;
+    --panel: #ffffff;
+    --border: #d9e0ea;
+    --text: #16202e;
+    --muted: #5b6b83;
+    --accent: #2f6feb;
+    --danger: #d92d3f;
+    --good: #1f9d64;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  .container { max-width: 960px; margin: 0 auto; padding: 24px; }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  h1 { font-size: 20px; margin: 0; letter-spacing: 0.02em; }
+  .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  button {
+    font: inherit;
+    font-size: 14px;
+    padding: 8px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+    cursor: pointer;
+  }
+  button#simulateBtn { background: var(--accent); border-color: var(--accent); color: #061225; font-weight: 600; }
+  button#predictBtn { background: #E8590C; border-color: #E8590C; color: #fff; font-weight: 600; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  button:not(:disabled):hover { filter: brightness(1.1); }
+
+  @keyframes blink { 0%, 100% { opacity: 0.25; } 50% { opacity: 1; } }
+
+  .stats { display: flex; gap: 12px; margin-bottom: 16px; }
+  .stat-card {
+    flex: 1;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .stat-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .stat-value { font-size: 26px; font-weight: 700; margin-top: 4px; }
+
+  .map-wrap {
+    position: relative;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  #map { width: 100%; aspect-ratio: 2 / 3; background: #eef0f2; }
+  .leaflet-container { background: #eef0f2; }
+  /* CartoDB Positron's tiles require an API key to render without a
+     watermark (confirmed live -- HTTP 200 but "API KEY REQUIRED" baked
+     into the image); reverted to OpenStreetMap tiles, muted toward a
+     lighter/cleaner palette to approximate that look without a key. */
+  .leaflet-tile-pane { filter: saturate(0.55) brightness(1.08) contrast(0.95); }
+
+  /* Reusable message toast -- same pill styling for both the
+     demand-rising and route-closed messages, color-coded by kind. */
+  .toast {
+    position: absolute;
+    top: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: 13px;
+    font-weight: 700;
+    padding: 8px 16px;
+    border-radius: 999px;
+    /* Solid, opaque background -- a translucent one blended into
+       whatever map tile color was underneath and became unreadable. */
+    background: var(--panel);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+    border: 1.5px solid var(--accent);
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+    z-index: 1000;
+    opacity: 1;
+    transition: opacity 0.3s ease;
+  }
+  .toast.hidden { opacity: 0; pointer-events: none; }
+  .toast .toast-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--accent);
+    animation: blink 1s ease-in-out infinite;
+  }
+  .toast.closure {
+    border-color: #b45309;
+    color: #b45309;
+  }
+  .toast.closure .toast-dot { background: #b45309; }
+
+  /* Zone markers -- Leaflet vector layers rendered as SVG <path>. The
+     small dot is a fixed-size location marker (!important to win over
+     Leaflet's own inline style); the demand circle underneath it is
+     sized/colored dynamically from JS via setStyle(), so it's left free
+     of !important and just gets a smooth transition for radius/opacity
+     changes between polls. */
+  path.zone-dot { fill: #1c2942 !important; stroke: var(--border) !important; stroke-width: 1.5 !important; opacity: 1 !important; }
+  path.zone-dot.zone-closed { fill: rgba(255, 92, 108, 0.25) !important; stroke: var(--danger) !important; }
+  .zone-tooltip {
+    background: none; border: none; box-shadow: none;
+    color: #1a2b42; font-size: 11px; font-weight: 700;
+    text-shadow: 0 0 3px #fff, 0 0 3px #fff, 0 0 3px #fff, 0 0 3px #fff;
+  }
+  .zone-tooltip.zone-closed-label { color: var(--danger); }
+  .zone-tooltip::before { display: none; }
+
+  path.zone-demand-circle {
+    pointer-events: none;
+    transition: r 0.6s ease, fill-opacity 0.6s ease;
+  }
+  .demand-number {
+    background: none; border: none; box-shadow: none;
+    color: #7a3300; font-size: 12px; font-weight: 800;
+    text-shadow: 0 0 3px #fff, 0 0 3px #fff, 0 0 3px #fff;
+    pointer-events: none;
+  }
+  .demand-number::before { display: none; }
+
+  path.route-path { transition: opacity 0.9s ease; }
+  path.route-path.fade-out { opacity: 0 !important; }
+
+  /* Vehicle marker (Leaflet divIcon) -- strip Leaflet's default icon
+     chrome, then lay out our own ghost-ring + rotating SVG + label. */
+  .vehicle-div-icon { background: transparent !important; border: none !important; }
+  .vehicle-marker { position: relative; width: 32px; height: 36px; }
+  .vehicle-icon-rotate { position: absolute; inset: 0; transform-origin: 50% 50%; }
+  .vehicle-shadow { fill: #000; opacity: 0.35; }
+  .wheel { fill: #1c1c1c; }
+  .wheel-hub { fill: #9a9a9a; }
+  .car-body { fill: #D85A30; }
+  .car-glass { fill: #5c2a16; }
+  .truck-cab { fill: #378ADD; }
+  .truck-glass { fill: #cfe8ff; }
+  .truck-box { fill: #EF9F27; }
+  .vehicle-label {
+    position: absolute; top: -12px; left: 0; width: 32px;
+    text-align: center; font-size: 9px; font-weight: 700; color: #1a2b42;
+    text-shadow: 0 0 3px #fff, 0 0 3px #fff, 0 0 3px #fff, 0 0 3px #fff;
+    pointer-events: none;
+  }
+  .ghost-ring {
+    position: absolute;
+    top: 4px; left: 20px;
+    width: 22px; height: 22px;
+    margin-left: -11px; margin-top: -11px;
+    border-radius: 50%;
+    border: 1.5px solid var(--accent);
+    animation: pulse 2s ease-out infinite;
+    pointer-events: none;
+  }
+  @keyframes pulse {
+    0%   { transform: scale(0.5); opacity: 0.7; }
+    70%  { transform: scale(1.8); opacity: 0; }
+    100% { transform: scale(1.8); opacity: 0; }
+  }
+
+  .legend { display: flex; gap: 16px; padding: 10px 16px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+
+  /* Map + event log side by side on wide screens, stacked on narrow. */
+  .main-row { display: flex; gap: 16px; align-items: flex-start; }
+  .main-row > .map-wrap { flex: 2; min-width: 0; }
+  .event-log-panel {
+    flex: 1.3;
+    min-width: 280px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+  }
+  /* Left column = demand prediction/rebalancing, right column =
+     disruption -- kept as two independent lists rather than one
+     interleaved feed, per request. */
+  .event-log-columns { display: flex; gap: 14px; flex-wrap: wrap; }
+  .event-log-col { flex: 1; min-width: 170px; display: flex; flex-direction: column; }
+  .event-log-col-title {
+    display: flex; align-items: center; gap: 6px;
+    font-size: 11px; color: var(--muted); text-transform: uppercase;
+    letter-spacing: 0.05em; margin-bottom: 10px;
+  }
+  .event-log-col-title .col-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; }
+  .event-log-col-title.rebalance .col-dot { background: var(--accent); }
+  .event-log-col-title.disruption .col-dot { background: var(--danger); }
+
+  .event-log-list {
+    overflow-y: auto;
+    max-height: 440px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-right: 4px;
+  }
+  .event-log-list:empty::after {
+    content: 'No events yet.';
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .event-log-entry {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    font-size: 12px;
+    line-height: 1.4;
+    padding: 7px 8px;
+    border-radius: 8px;
+    background: rgba(15, 23, 42, 0.04);
+    transition: opacity 0.4s ease, background 0.15s ease;
+  }
+  .event-log-entry.clickable { cursor: pointer; }
+  .event-log-entry.clickable:hover { background: rgba(15, 23, 42, 0.08); }
+  .event-log-entry .log-icon { flex: 0 0 auto; width: 15px; height: 15px; margin-top: 1px; }
+  .event-log-entry .log-icon svg { display: block; width: 100%; height: 100%; }
+  .event-log-entry .log-body { flex: 1; min-width: 0; }
+  .event-log-entry .log-time {
+    display: block;
+    color: var(--muted);
+    font-size: 10px;
+    margin-bottom: 2px;
+    font-variant-numeric: tabular-nums;
+  }
+  .event-log-entry.rebalance { border-left: 3px solid var(--accent); }
+  .event-log-entry.disruption { border-left: 3px solid var(--danger); }
+
+  /* Brief highlight pulse used when a log entry is clicked -- flies the
+     map to the relevant zone/vehicle and rings it for a couple seconds. */
+  path.click-highlight-ring {
+    fill: none !important;
+    stroke-width: 3 !important;
+    pointer-events: none;
+    animation: clickHighlight 1.6s ease-out forwards;
+  }
+  @keyframes clickHighlight {
+    0%   { r: 8; opacity: 1; }
+    100% { r: 42; opacity: 0; }
+  }
+
+  @media (max-width: 800px) {
+    .main-row { flex-direction: column; }
+    .main-row > .map-wrap, .event-log-panel { width: 100%; }
+  }
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <h1>Convoy — Fleet Re-optimization</h1>
+    <div class="controls">
+      <button id="predictBtn">Predict demand</button>
+      <button id="simulateBtn">Simulate road closure</button>
+      <button id="resetBtn">Reset</button>
+    </div>
+  </div>
+
+  <div class="stats">
+    <div class="stat-card">
+      <div class="stat-label">Vehicles rerouted</div>
+      <div class="stat-value" id="statRerouted">—</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">Recompute time</div>
+      <div class="stat-value" id="statRecompute">—</div>
+    </div>
+  </div>
+
+  <div class="main-row">
+    <div class="map-wrap">
+      <div id="toast" class="toast hidden"><span class="toast-dot"></span><span id="toastMessage"></span></div>
+      <div id="map"></div>
+      <div class="legend">
+        <span><span class="swatch" style="background:#D85A30"></span>Car</span>
+        <span><span class="swatch" style="background:#EF9F27"></span>Truck</span>
+        <span><span class="swatch" style="background:var(--accent);opacity:.6"></span>Vehicle ghost ring (static, visual only)</span>
+        <span><span class="swatch" style="background:#E8590C"></span>Circle size/color = predicted demand</span>
+        <span><span class="swatch" style="background:var(--danger);opacity:.5"></span>Closed zone</span>
+      </div>
+    </div>
+    <div class="event-log-panel">
+      <div class="event-log-columns">
+        <div class="event-log-col">
+          <div class="event-log-col-title rebalance"><span class="col-dot"></span>Demand Prediction</div>
+          <div class="event-log-list" id="eventLogRebalance"></div>
+        </div>
+        <div class="event-log-col">
+          <div class="event-log-col-title disruption"><span class="col-dot"></span>Road Closures</div>
+          <div class="event-log-list" id="eventLogDisruption"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+const API_BASE = 'http://127.0.0.1:8010';
+const OSRM_BASE = 'http://router.project-osrm.org/route/v1/driving';
+const CLOSED_ZONE_ID = 1;
+
+function randomBetween(min, max) { return min + Math.random() * (max - min); }
+
+// ---------------------------------------------------------------------
+// Geo helpers (spherical earth -- fine at city scale).
+// ---------------------------------------------------------------------
+function haversineMeters(lat1, lon1, lat2, lon2) {
+  const R = 6371000;
+  const p1 = lat1 * Math.PI / 180, p2 = lat2 * Math.PI / 180;
+  const dphi = (lat2 - lat1) * Math.PI / 180, dl = (lon2 - lon1) * Math.PI / 180;
+  const a = Math.sin(dphi / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+function bearingBetween(lat1, lon1, lat2, lon2) {
+  const p1 = lat1 * Math.PI / 180, p2 = lat2 * Math.PI / 180, dl = (lon2 - lon1) * Math.PI / 180;
+  const y = Math.sin(dl) * Math.cos(p2);
+  const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+}
+
+// Point at `distanceM` meters from (lat,lon) along `bearingDeg`.
+function destinationPoint(lat, lon, bearingDeg, distanceM) {
+  const R = 6371000;
+  const br = bearingDeg * Math.PI / 180;
+  const lat1 = lat * Math.PI / 180, lon1 = lon * Math.PI / 180;
+  const lat2 = Math.asin(
+    Math.sin(lat1) * Math.cos(distanceM / R) + Math.cos(lat1) * Math.sin(distanceM / R) * Math.cos(br)
+  );
+  const lon2 = lon1 + Math.atan2(
+    Math.sin(br) * Math.sin(distanceM / R) * Math.cos(lat1),
+    Math.cos(distanceM / R) - Math.sin(lat1) * Math.sin(lat2)
+  );
+  return [lat2 * 180 / Math.PI, lon2 * 180 / Math.PI];
+}
+
+// ---------------------------------------------------------------------
+// Toast: one reusable component for both message kinds.
+// ---------------------------------------------------------------------
+const toastEl = document.getElementById('toast');
+const toastMessageEl = document.getElementById('toastMessage');
+let toastTimer = null;
+const TOAST_DURATION_MS = 4500;
+
+function showToast(message, kind) {
+  toastMessageEl.textContent = message;
+  toastEl.className = `toast ${kind}`;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.add('hidden'), TOAST_DURATION_MS);
+}
+
+// ---------------------------------------------------------------------
+// Persistent event log: unlike the toast, entries are never removed --
+// scroll up to see the full history. Newest on top; older entries fade
+// slightly (but stay fully present in the DOM) so recent activity still
+// stands out. Split into two independent lists (demand prediction vs.
+// disruption) rather than one interleaved feed. Entries with location
+// metadata are clickable -- flies the map to and highlights the
+// relevant zone/vehicle's *current* position (not a historic replay of
+// the exact path it took, which we don't persist).
+// ---------------------------------------------------------------------
+const eventLogLists = {
+  rebalance: document.getElementById('eventLogRebalance'),
+  disruption: document.getElementById('eventLogDisruption'),
+};
+const eventLogEntriesByKind = { rebalance: [], disruption: [] };
+const LOG_FADE_STEP = 0.06;
+const LOG_MIN_OPACITY = 0.4;
+
+const LOG_ICONS = {
+  demandRise: '<svg viewBox="0 0 16 16"><path d="M2 12 L6.5 6.8 L9.5 9.3 L14 3.3" stroke="#E8590C" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M10.2 3 H14 V6.8" stroke="#E8590C" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  dispatch: '<svg viewBox="0 0 16 16"><rect x="1.5" y="7" width="9.5" height="4.5" rx="1.5" fill="#4f9dff"/><path d="M11 7.8 H13.8 L14.5 9.3 V11.5 H11 Z" fill="#4f9dff"/><circle cx="4.3" cy="12.2" r="1.4" fill="#0e1626"/><circle cx="9" cy="12.2" r="1.4" fill="#0e1626"/><circle cx="12.8" cy="12.2" r="1.4" fill="#0e1626"/></svg>',
+  closure: '<svg viewBox="0 0 16 16"><rect x="1" y="6.5" width="14" height="3.2" rx="1" fill="#b45309" transform="rotate(-10 8 8)"/></svg>',
+  reroute: '<svg viewBox="0 0 16 16"><path d="M2.5 12.5 Q2.5 7.5 7.5 7.5 H11.5" stroke="#d92d3f" stroke-width="2" fill="none" stroke-linecap="round"/><path d="M9.3 4.8 L12.3 7.5 L9.3 10.2" stroke="#d92d3f" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+};
+
+function logEvent(message, kind, iconKey, meta) {
+  const now = new Date();
+  const time = [now.getHours(), now.getMinutes(), now.getSeconds()]
+    .map(n => String(n).padStart(2, '0')).join(':');
+  const listEl = eventLogLists[kind];
+  const entries = eventLogEntriesByKind[kind];
+  if (!listEl || !entries) return;
+
+  const entry = document.createElement('div');
+  entry.className = `event-log-entry ${kind}${meta ? ' clickable' : ''}`;
+  entry.innerHTML = `
+    <span class="log-icon">${LOG_ICONS[iconKey] || ''}</span>
+    <span class="log-body"><span class="log-time">${time}</span>${message}</span>
+  `;
+  if (meta) entry.addEventListener('click', () => replayLogEvent(meta));
+
+  listEl.insertBefore(entry, listEl.firstChild);
+  entries.unshift(entry);
+  entries.forEach((el, i) => {
+    el.style.opacity = String(Math.max(LOG_MIN_OPACITY, 1 - i * LOG_FADE_STEP));
+  });
+}
+
+// Flies the map to (lat, lon) and draws a brief expanding ring in
+// `color` -- the visual "look here" triggered by clicking a log entry.
+function flyAndPulse(lat, lon, color) {
+  map.flyTo([lat, lon], Math.max(map.getZoom(), 14), { duration: 0.6 });
+  const ring = L.circleMarker([lat, lon], {
+    radius: 8, color, className: 'click-highlight-ring', interactive: false,
+  }).addTo(map);
+  setTimeout(() => map.removeLayer(ring), 1700);
+}
+
+// Every log entry names a zone in its text, so every click anchors on
+// that zone -- stable and unambiguous, unlike a vehicle's live position
+// which may have drifted well away from the event by the time it's
+// clicked (patrol, a later rebalance, etc.).
+function replayLogEvent(meta) {
+  const zone = zoneById(meta.zoneId);
+  if (zone) flyAndPulse(zone.lat, zone.lon, meta.color);
+}
+
+// ---------------------------------------------------------------------
+// Map + zones. Zone lat/lng come from the database via GET /zones,
+// not hardcoded -- the map is centered/fit to whatever it returns.
+// ---------------------------------------------------------------------
+const map = L.map('map', { zoomControl: true, attributionControl: true });
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution: '&copy; OpenStreetMap contributors',
+  maxZoom: 19,
+}).addTo(map);
+
+// Capped so the default view shows the 6 zones clearly without dense
+// minor-street-name clutter -- users can still zoom in further manually.
+const DEFAULT_MAX_ZOOM = 13;
+
+// Demand visualization: a single warm color, scaled by radius + opacity
+// relative to the max score across all 6 zones (not an absolute scale --
+// scores range from single digits to 4 figures depending on hour).
+const DEMAND_COLOR = '#E8590C';
+const DEMAND_MIN_RADIUS = 10;
+const DEMAND_MAX_RADIUS = 36;
+const DEMAND_MIN_OPACITY = 0.15;
+const DEMAND_MAX_OPACITY = 0.85;
+
+let ZONES = [];
+const zoneLayers = new Map(); // zone_id -> { dot, demand }
+
+function zoneById(id) { return ZONES.find(z => z.zone_id === id); }
+function zoneNameById(id) {
+  const z = zoneById(id);
+  return z ? z.name : `zone ${id}`;
+}
+
+function drawZones() {
+  zoneLayers.forEach(({ dot, demand }) => { map.removeLayer(dot); map.removeLayer(demand); });
+  zoneLayers.clear();
+  ZONES.forEach(z => {
+    // Demand circle underneath -- size/color set dynamically from
+    // /predictions; starts at its smallest/faintest until the first poll.
+    const demand = L.circleMarker([z.lat, z.lon], {
+      radius: DEMAND_MIN_RADIUS, className: 'zone-demand-circle', interactive: false,
+      stroke: false, fill: true, fillColor: DEMAND_COLOR, fillOpacity: DEMAND_MIN_OPACITY,
+    }).addTo(map);
+    demand.bindTooltip('—', {
+      permanent: true, direction: 'center', className: 'demand-number',
+    }).openTooltip();
+
+    // Small fixed location marker on top, carries the zone name + the
+    // closed-zone styling (independent of the demand visualization).
+    const dot = L.circleMarker([z.lat, z.lon], {
+      radius: 7, className: 'zone-dot', interactive: false, fill: true,
+    }).addTo(map);
+    dot.bindTooltip(z.name, {
+      permanent: true, direction: 'top', offset: [0, -16], className: 'zone-tooltip',
+    }).openTooltip();
+
+    zoneLayers.set(z.zone_id, { dot, demand });
+  });
+}
+
+function setZoneClosed(zoneId, closed) {
+  const layer = zoneLayers.get(zoneId);
+  if (!layer) return;
+  const dotEl = layer.dot.getElement();
+  if (dotEl) dotEl.classList.toggle('zone-closed', closed);
+  const tooltipEl = layer.dot.getTooltip() ? layer.dot.getTooltip().getElement() : null;
+  if (tooltipEl) tooltipEl.classList.toggle('zone-closed-label', closed);
+}
+
+async function loadZones() {
+  const res = await fetch(`${API_BASE}/zones`);
+  if (!res.ok) throw new Error(`GET /zones failed: HTTP ${res.status}`);
+  ZONES = await res.json();
+  map.fitBounds(L.latLngBounds(ZONES.map(z => [z.lat, z.lon])), { padding: [50, 50], maxZoom: DEFAULT_MAX_ZOOM });
+  drawZones();
+}
+
+// ---------------------------------------------------------------------
+// Vehicle icons -- original flat-illustration car/truck, top-down, drawn
+// once as SVG and reused inside each Leaflet divIcon.
+// ---------------------------------------------------------------------
+function carMarkup() {
+  return `
+    <ellipse class="vehicle-shadow" cx="0" cy="4" rx="10" ry="4"></ellipse>
+    <circle class="wheel" cx="-7" cy="6" r="2.8"></circle>
+    <circle class="wheel-hub" cx="-7" cy="6" r="1.1"></circle>
+    <circle class="wheel" cx="7" cy="6" r="2.8"></circle>
+    <circle class="wheel-hub" cx="7" cy="6" r="1.1"></circle>
+    <rect class="car-body" x="-6" y="-14" width="12" height="26" rx="4"></rect>
+    <rect class="car-glass" x="-4" y="-11" width="8" height="6" rx="1.5"></rect>
+  `;
+}
+
+function truckMarkup() {
+  return `
+    <ellipse class="vehicle-shadow" cx="0" cy="6" rx="11" ry="4.2"></ellipse>
+    <circle class="wheel" cx="-7.5" cy="6" r="2.8"></circle>
+    <circle class="wheel-hub" cx="-7.5" cy="6" r="1.1"></circle>
+    <circle class="wheel" cx="7.5" cy="6" r="2.8"></circle>
+    <circle class="wheel-hub" cx="7.5" cy="6" r="1.1"></circle>
+    <rect class="truck-box" x="-7" y="-6" width="14" height="17" rx="2.5"></rect>
+    <rect class="truck-cab" x="-6" y="-14" width="12" height="8" rx="2.5"></rect>
+    <rect class="truck-glass" x="-4" y="-12.5" width="8" height="4" rx="1"></rect>
+  `;
+}
+
+function vehicleKind(vehicleId) {
+  return vehicleId % 2 === 0 ? 'car' : 'truck';
+}
+
+function vehicleIconHtml(vehicleId) {
+  const shapes = vehicleKind(vehicleId) === 'car' ? carMarkup() : truckMarkup();
+  return `
+    <div class="vehicle-marker">
+      <div class="ghost-ring"></div>
+      <div class="vehicle-icon-rotate">
+        <svg viewBox="-16 -20 32 36" width="32" height="36">${shapes}</svg>
+      </div>
+      <div class="vehicle-label">${vehicleId}</div>
+    </div>
+  `;
+}
+
+function makeVehicleIcon(vehicleId) {
+  return L.divIcon({
+    html: vehicleIconHtml(vehicleId),
+    className: 'vehicle-div-icon',
+    iconSize: [32, 36],
+    iconAnchor: [16, 22],
+  });
+}
+
+// ---------------------------------------------------------------------
+// OSRM routing -- real road-following paths for every vehicle move
+// (idle patrol, rebalancing, and disruption reroutes alike). Patrol
+// repeats the same A<->B pair indefinitely, so routes are cached by
+// endpoint pair (the reverse leg is just the cached path reversed) to
+// avoid hammering the public OSRM demo server with a request every
+// few seconds per vehicle.
+// ---------------------------------------------------------------------
+const routeCache = new Map();
+function routeKey(p1, p2) {
+  const r = n => n.toFixed(5);
+  return `${r(p1[0])},${r(p1[1])}|${r(p2[0])},${r(p2[1])}`;
+}
+
+async function fetchRoute(p1, p2) {
+  const key = routeKey(p1, p2);
+  if (routeCache.has(key)) return routeCache.get(key);
+  const revKey = routeKey(p2, p1);
+  if (routeCache.has(revKey)) {
+    const reversed = [...routeCache.get(revKey)].reverse();
+    routeCache.set(key, reversed);
+    return reversed;
+  }
+  const url = `${OSRM_BASE}/${p1[1]},${p1[0]};${p2[1]},${p2[0]}?geometries=geojson`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`OSRM request failed: HTTP ${res.status}`);
+  const data = await res.json();
+  if (!data.routes || !data.routes.length) throw new Error('OSRM returned no route');
+  const coords = data.routes[0].geometry.coordinates.map(([lon, lat]) => [lat, lon]);
+  routeCache.set(key, coords);
+  return coords;
+}
+
+// ---------------------------------------------------------------------
+// Vehicle state machine: every vehicle is either patrolling (idle,
+// looping along a short local road segment so the map is never static)
+// or busy (mid a real move, driven by rebalancing or a disruption).
+//
+// `resetToken` invalidates every in-flight animation on Reset; each
+// vehicle's own `moveToken` invalidates a *superseded* chain (e.g. a
+// disruption interrupting an in-progress rebalance move).
+// ---------------------------------------------------------------------
+const PATROL_RADIUS_M_RANGE = [60, 110];
+const PATROL_TRIP_MS_RANGE = [3000, 4000];
+const PATROL_PAUSE_MS = 400;
+const REBALANCE_TRIP_MS_RANGE = [4000, 5000];
+const DISRUPTION_TRIP_MS_RANGE = [4000, 6000];
+const DISRUPTION_STAGGER_MS = 400;
+
+let resetToken = 0;
+const vehicleMarkers = new Map(); // vehicleId -> L.marker
+const vehicleStates = new Map();  // vehicleId -> { busy, moveToken, rafId, patrolTimer, patrolPair, patrolNext }
+const activeRoutePolylines = new Set(); // every route polyline currently on the map, pending or fading
+
+function removeRoutePolyline(polyline) {
+  activeRoutePolylines.delete(polyline);
+  map.removeLayer(polyline);
+}
+
+function pickPatrolPair(lat, lon) {
+  const bearing = Math.random() * 360;
+  const half = randomBetween(PATROL_RADIUS_M_RANGE[0], PATROL_RADIUS_M_RANGE[1]);
+  return [destinationPoint(lat, lon, bearing, half), destinationPoint(lat, lon, (bearing + 180) % 360, half)];
+}
+
+function stopPatrol(vehicleId) {
+  const state = vehicleStates.get(vehicleId);
+  if (!state) return;
+  if (state.patrolTimer) clearTimeout(state.patrolTimer);
+  state.patrolTimer = null;
+  if (state.rafId) cancelAnimationFrame(state.rafId);
+  state.rafId = null;
+  state.busy = true;
+}
+
+function resumePatrolAt(vehicleId, lat, lon) {
+  const state = vehicleStates.get(vehicleId);
+  if (!state) return;
+  state.busy = false;
+  state.patrolPair = pickPatrolPair(lat, lon);
+  state.patrolNext = 0;
+  startPatrol(vehicleId, resetToken);
+}
+
+// Animates `marker` along `coords` (an array of [lat,lon] from OSRM)
+// over `totalMs`, rotating the icon to face each segment's real bearing.
+// Optionally draws the path as a dashed polyline while traveling it.
+function animateAlongPath(vehicleId, coords, totalMs, drawRoute, onDone) {
+  const state = vehicleStates.get(vehicleId);
+  const marker = vehicleMarkers.get(vehicleId);
+  if (!state || !marker || coords.length < 2) { onDone(); return; }
+
+  const myResetToken = resetToken;
+  state.moveToken = (state.moveToken || 0) + 1;
+  const myMoveToken = state.moveToken;
+  const stillCurrent = () => resetToken === myResetToken && state.moveToken === myMoveToken;
+
+  const segLens = [];
+  let total = 0;
+  for (let i = 0; i < coords.length - 1; i++) {
+    const d = haversineMeters(coords[i][0], coords[i][1], coords[i + 1][0], coords[i + 1][1]);
+    segLens.push(d);
+    total += d;
+  }
+
+  let polyline = null;
+  if (drawRoute && total > 0) {
+    polyline = L.polyline(coords, {
+      className: 'route-path', color: '#4f9dff', weight: 3, opacity: 0.85, dashArray: '8,6',
+    }).addTo(map);
+    activeRoutePolylines.add(polyline);
+  }
+
+  const iconEl = marker.getElement();
+  const rotateEl = iconEl ? iconEl.querySelector('.vehicle-icon-rotate') : null;
+  const startTime = performance.now();
+
+  function finish() {
+    state.rafId = null;
+    if (polyline) {
+      const el = polyline.getElement();
+      if (el) el.classList.add('fade-out');
+      // Always remove after the fade, regardless of whether this vehicle
+      // has already moved on to its next leg -- this specific polyline
+      // object is done either way, and leaving its removal gated on
+      // `stillCurrent()` let patrol's fast tick cadence (400ms pause)
+      // outrun the 900ms fade, silently skipping cleanup and leaking
+      // polylines onto the map indefinitely.
+      setTimeout(() => removeRoutePolyline(polyline), 900);
+    }
+    onDone();
+  }
+
+  function frame(now) {
+    if (!stillCurrent()) return;
+    const frac = total > 0 ? Math.min(1, (now - startTime) / totalMs) : 1;
+    let lat, lon, heading = null;
+    if (total === 0) {
+      [lat, lon] = coords[coords.length - 1];
+    } else {
+      const distTarget = frac * total;
+      let acc = 0, idx = 0;
+      while (idx < segLens.length - 1 && acc + segLens[idx] < distTarget) { acc += segLens[idx]; idx++; }
+      const segLen = segLens[idx] || 1;
+      const segFrac = Math.min(1, (distTarget - acc) / segLen);
+      const [lat1, lon1] = coords[idx], [lat2, lon2] = coords[idx + 1];
+      lat = lat1 + (lat2 - lat1) * segFrac;
+      lon = lon1 + (lon2 - lon1) * segFrac;
+      heading = bearingBetween(lat1, lon1, lat2, lon2);
+    }
+    marker.setLatLng([lat, lon]);
+    if (heading !== null && rotateEl) rotateEl.style.transform = `rotate(${heading}deg)`;
+    if (frac < 1) {
+      state.rafId = requestAnimationFrame(frame);
+    } else {
+      finish();
+    }
+  }
+  state.rafId = requestAnimationFrame(frame);
+}
+
+async function startPatrol(vehicleId, token) {
+  if (token !== resetToken) return;
+  const state = vehicleStates.get(vehicleId);
+  if (!state || state.busy) return;
+  const [a, b] = state.patrolPair;
+  const target = state.patrolNext === 0 ? a : b;
+  const current = state.patrolNext === 0 ? b : a;
+  state.patrolNext = state.patrolNext === 0 ? 1 : 0;
+
+  try {
+    const coords = await fetchRoute(current, target);
+    if (token !== resetToken || state.busy) return; // superseded while awaiting
+    const durationMs = randomBetween(PATROL_TRIP_MS_RANGE[0], PATROL_TRIP_MS_RANGE[1]);
+    animateAlongPath(vehicleId, coords, durationMs, true, () => {
+      if (token !== resetToken || state.busy) return;
+      state.patrolTimer = setTimeout(() => startPatrol(vehicleId, token), PATROL_PAUSE_MS);
+    });
+  } catch (err) {
+    console.error('patrol route fetch failed', err);
+    if (token !== resetToken || state.busy) return;
+    state.patrolTimer = setTimeout(() => startPatrol(vehicleId, token), 3000);
+  }
+}
+
+// Drives a vehicle to (destLat, destLon) along a real OSRM road route --
+// the single primitive behind both rebalancing and disruption reroutes.
+// `durationMs` is chosen by the caller (not randomized internally) so it
+// can be logged as a real ETA before the trip starts.
+async function driveVehicleTo(vehicleId, destLat, destLon, durationMs, onArrive) {
+  const state = vehicleStates.get(vehicleId);
+  const marker = vehicleMarkers.get(vehicleId);
+  if (!state || !marker) return;
+  stopPatrol(vehicleId);
+  const origin = marker.getLatLng();
+  try {
+    const coords = await fetchRoute([origin.lat, origin.lng], [destLat, destLon]);
+    animateAlongPath(vehicleId, coords, durationMs, true, () => {
+      resumePatrolAt(vehicleId, destLat, destLon);
+      if (onArrive) onArrive();
+    });
+  } catch (err) {
+    console.error('drive route fetch failed', err);
+    // Don't strand the vehicle mid-move over a transient OSRM hiccup.
+    marker.setLatLng([destLat, destLon]);
+    resumePatrolAt(vehicleId, destLat, destLon);
+    if (onArrive) onArrive();
+  }
+}
+
+function renderVehicles(vehicles) {
+  resetToken++;
+  const myToken = resetToken;
+  vehicleMarkers.forEach(m => map.removeLayer(m));
+  vehicleMarkers.clear();
+  vehicleStates.forEach(s => { if (s.rafId) cancelAnimationFrame(s.rafId); if (s.patrolTimer) clearTimeout(s.patrolTimer); });
+  vehicleStates.clear();
+
+  vehicles.forEach(v => {
+    const marker = L.marker([v.lat, v.lon], { icon: makeVehicleIcon(v.vehicle_id) }).addTo(map);
+    vehicleMarkers.set(v.vehicle_id, marker);
+    vehicleStates.set(v.vehicle_id, {
+      busy: false,
+      moveToken: 0,
+      rafId: null,
+      patrolTimer: null,
+      patrolPair: pickPatrolPair(v.lat, v.lon),
+      patrolNext: 1,
+    });
+    setTimeout(() => startPatrol(v.vehicle_id, myToken), randomBetween(0, 2000));
+  });
+}
+
+// Vehicles landing in the same zone would otherwise stack exactly on the
+// zone center -- spread them evenly around a small ring instead so each
+// stays individually visible. Sorted by vehicle_id for a stable layout.
+function zoneSpreadDestinations(assignments) {
+  const groups = new Map();
+  assignments.forEach(a => {
+    if (!groups.has(a.assigned_zone_id)) groups.set(a.assigned_zone_id, []);
+    groups.get(a.assigned_zone_id).push(a);
+  });
+  const dest = new Map();
+  groups.forEach(list => {
+    list.sort((a, b) => a.vehicle_id - b.vehicle_id);
+    const n = list.length;
+    const radiusM = n <= 1 ? 0 : Math.min(35 + (n - 1) * 20, 90);
+    list.forEach((a, i) => {
+      const angle = (i / n) * 360 - 90;
+      const point = radiusM > 0 ? destinationPoint(a.new_lat, a.new_lon, angle, radiusM) : [a.new_lat, a.new_lon];
+      dest.set(a.vehicle_id, point);
+    });
+  });
+  return dest;
+}
+
+async function loadFleet() {
+  const res = await fetch(`${API_BASE}/fleet`);
+  if (!res.ok) throw new Error(`GET /fleet failed: HTTP ${res.status}`);
+  renderVehicles(await res.json());
+}
+
+const predictBtn = document.getElementById('predictBtn');
+const simulateBtn = document.getElementById('simulateBtn');
+const resetBtn = document.getElementById('resetBtn');
+const statRerouted = document.getElementById('statRerouted');
+const statRecompute = document.getElementById('statRecompute');
+
+// ---------------------------------------------------------------------
+// Disruption flow: one toast, then each affected vehicle drives its
+// real road-following reroute, staggered so they visibly move one
+// after another rather than all snapping at once.
+// ---------------------------------------------------------------------
+function animateDisruptionAssignments(assignments) {
+  const dest = zoneSpreadDestinations(assignments);
+  let remaining = assignments.length;
+  if (remaining === 0) {
+    disruptionInFlight = false;
+    simulateBtn.disabled = false;
+    resetBtn.disabled = false;
+    predictBtn.disabled = false;
+    return;
+  }
+  assignments.forEach((a, i) => {
+    setTimeout(() => {
+      const [lat, lon] = dest.get(a.vehicle_id);
+      const durationMs = Math.round(randomBetween(DISRUPTION_TRIP_MS_RANGE[0], DISRUPTION_TRIP_MS_RANGE[1]));
+      const zoneName = zoneNameById(a.assigned_zone_id);
+      logEvent(
+        `Vehicle ${a.vehicle_id} rerouting — new path via <strong>${zoneName}</strong>, ETA ${Math.round(durationMs / 1000)}s`,
+        // Anchored on the destination zone named in the text, not the
+        // vehicle's live position -- by the time this gets clicked the
+        // vehicle may have long since moved on (patrol, a later
+        // rebalance, etc.), which read as "wrong" even though it was
+        // technically "where vehicle N is right now".
+        'disruption', 'reroute', { type: 'zone', zoneId: a.assigned_zone_id, color: '#ff5c6c' }
+      );
+      driveVehicleTo(a.vehicle_id, lat, lon, durationMs, () => {
+        remaining--;
+        if (remaining === 0) {
+          disruptionInFlight = false;
+          simulateBtn.disabled = false;
+          resetBtn.disabled = false;
+          predictBtn.disabled = false;
+        }
+      });
+    }, i * DISRUPTION_STAGGER_MS);
+  });
+}
+
+// Guards against re-entrancy: the button is disabled during a run so a
+// normal click can't double-fire this, but nothing stops a second call
+// via other means -- overlapping runs would each spread their own
+// vehicle-move completions across two independent `remaining` counters,
+// and the loser's counter would never reach 0, permanently stranding the
+// buttons disabled even though every vehicle actually finished moving.
+let disruptionInFlight = false;
+
+async function simulateDisruption() {
+  if (disruptionInFlight) return;
+  disruptionInFlight = true;
+  simulateBtn.disabled = true;
+  resetBtn.disabled = true;
+  predictBtn.disabled = true;
+  showToast(`Route closed near ${zoneNameById(CLOSED_ZONE_ID)} — recalculating`, 'closure');
+  logEvent(
+    `Road closed near <strong>${zoneNameById(CLOSED_ZONE_ID)}</strong>`,
+    'disruption', 'closure', { type: 'zone', zoneId: CLOSED_ZONE_ID, color: '#ffb020' }
+  );
+  try {
+    const res = await fetch(`${API_BASE}/disrupt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ closed_zone_id: CLOSED_ZONE_ID }),
+    });
+    if (!res.ok) throw new Error(`POST /disrupt failed: HTTP ${res.status}`);
+    const data = await res.json();
+
+    setZoneClosed(CLOSED_ZONE_ID, true);
+    statRerouted.textContent = data.vehicles_rerouted;
+    statRecompute.textContent = `${data.recompute_seconds}s`;
+    rebalanceInFlight = false; // a disruption supersedes any pending rebalance goal
+    animateDisruptionAssignments(data.assignments);
+  } catch (err) {
+    console.error(err);
+    alert(`Simulating the road closure failed: ${err.message}`);
+    disruptionInFlight = false;
+    simulateBtn.disabled = false;
+    resetBtn.disabled = false;
+    predictBtn.disabled = false;
+  }
+}
+
+async function reset() {
+  resetBtn.disabled = true;
+  simulateBtn.disabled = true;
+  predictBtn.disabled = true;
+  disruptionInFlight = false;
+  try {
+    setZoneClosed(CLOSED_ZONE_ID, false);
+    toastEl.classList.add('hidden');
+    rebalanceInFlight = false;
+    activeRoutePolylines.forEach(p => map.removeLayer(p));
+    activeRoutePolylines.clear();
+    statRerouted.textContent = '—';
+    statRecompute.textContent = '—';
+    await loadFleet();
+  } catch (err) {
+    console.error(err);
+    alert(`Reloading the fleet failed: ${err.message}`);
+  } finally {
+    resetBtn.disabled = false;
+    simulateBtn.disabled = false;
+    predictBtn.disabled = false;
+  }
+}
+
+simulateBtn.addEventListener('click', simulateDisruption);
+resetBtn.addEventListener('click', reset);
+
+// ---------------------------------------------------------------------
+// Rebalancing flow: continuous, independent of Simulate/Reset. Polls
+// /predictions every 7s to (a) always nudge each zone's ambient demand
+// ring, and (b) once per real hour, compare this hour's prediction to
+// the previous hour's -- when the top zone differs or a zone's score
+// jumped meaningfully, announce it and send the nearest idle vehicle.
+// At most one rebalance move is in flight at a time.
+// ---------------------------------------------------------------------
+const PREDICTIONS_POLL_MS = 7000;
+const DEMAND_JUMP_RELATIVE = 0.25;
+const DEMAND_JUMP_ABS_MIN = 15;
+const REBALANCE_WATCHDOG_MS = 60000;
+
+let lastEvaluatedHour = null;
+let rebalanceInFlight = false;
+let rebalanceEventCount = 0;
+let lastPollTop = null; // { zone, score } from the most recent /predictions poll
+
+function updateZoneDemandCircles(predictions) {
+  const scores = Object.values(predictions);
+  const maxScore = Math.max(...scores, 1e-6);
+  ZONES.forEach(z => {
+    const layer = zoneLayers.get(z.zone_id);
+    if (!layer) return;
+    const score = predictions[z.name] ?? 0;
+    const relative = Math.max(0, Math.min(1, score / maxScore));
+    const radius = DEMAND_MIN_RADIUS + relative * (DEMAND_MAX_RADIUS - DEMAND_MIN_RADIUS);
+    const opacity = DEMAND_MIN_OPACITY + relative * (DEMAND_MAX_OPACITY - DEMAND_MIN_OPACITY);
+    layer.demand.setStyle({ radius, fillOpacity: opacity });
+    layer.demand.setTooltipContent(String(Math.round(score)));
+  });
+}
+
+async function fetchPredictionsFor(hourOfDay, dayOfWeek) {
+  const res = await fetch(`${API_BASE}/predictions?hour_of_day=${hourOfDay}&day_of_week=${dayOfWeek}`);
+  if (!res.ok) throw new Error(`GET /predictions (hour=${hourOfDay}) failed: HTTP ${res.status}`);
+  return res.json();
+}
+
+function detectDemandTrigger(current, previous) {
+  const zones = Object.keys(current);
+  const newTop = zones.reduce((a, b) => (current[a] >= current[b] ? a : b));
+  const prevTop = zones.reduce((a, b) => (previous[a] >= previous[b] ? a : b));
+  if (newTop !== prevTop) return newTop;
+  for (const z of zones) {
+    const prev = previous[z] ?? 0;
+    const delta = current[z] - prev;
+    if (prev > 0 && delta >= DEMAND_JUMP_ABS_MIN && delta / prev >= DEMAND_JUMP_RELATIVE) return z;
+  }
+  return null;
+}
+
+// The trained model only varies by hour-of-day/day-of-week, so comparing
+// consecutive 7s polls within the same hour always sees an identical
+// score (confirmed via the console log below -- delta is exactly 0
+// except right at an hour boundary). Instead, once per real hour,
+// compare this hour's prediction to the *previous* hour's -- a genuine,
+// model-driven demand trend that's meaningful to check on every poll
+// without needing to wait for the underlying feature to change.
+async function checkHourlyDemandTrend(currentPredictions) {
+  const now = new Date();
+  const hour = now.getHours();
+  if (hour === lastEvaluatedHour) {
+    console.log(`[rebalance-check] hour ${hour} already evaluated this run -- skipping (checked every poll, evaluated once per hour)`);
+    return;
+  }
+  lastEvaluatedHour = hour;
+
+  const dow = (now.getDay() + 6) % 7; // JS Sun=0..Sat=6 -> Python Mon=0..Sun=6
+  const prevHour = (hour + 23) % 24;
+  const prevDow = hour === 0 ? (dow + 6) % 7 : dow;
+
+  try {
+    const previous = await fetchPredictionsFor(prevHour, prevDow);
+    const triggerZone = detectDemandTrigger(currentPredictions, previous);
+    console.log(
+      `[rebalance-check] hour ${hour} vs hour ${prevHour}: ${triggerZone ? `TRIGGERED (${triggerZone})` : 'no trigger'}`,
+      {
+        current: Object.fromEntries(Object.entries(currentPredictions).map(([z, v]) => [z, v.toFixed(1)])),
+        previous: Object.fromEntries(Object.entries(previous).map(([z, v]) => [z, v.toFixed(1)])),
+      }
+    );
+    if (triggerZone && rebalanceInFlight) {
+      console.log(`[rebalance-check] trigger fired (${triggerZone}) but a rebalance move is already in flight -- skipped`);
+    } else if (triggerZone) {
+      const score = currentPredictions[triggerZone];
+      const zone = ZONES.find(z => z.name === triggerZone);
+      rebalanceEventCount++;
+      showToast(`Demand rising in ${triggerZone}`, 'demand');
+      logEvent(
+        `Demand predicted to rise in <strong>${triggerZone}</strong> (${Math.round(score)} rides/hr)`,
+        'rebalance', 'demandRise', zone ? { type: 'zone', zoneId: zone.zone_id, color: '#E8590C' } : null
+      );
+      startRebalanceMove(triggerZone);
+    }
+  } catch (err) {
+    console.error('hourly demand trend check failed', err);
+  }
+}
+
+// `onDone` fires once the dispatched vehicle arrives, or immediately if no
+// dispatch actually started (unknown zone / no idle vehicle) -- callers that
+// disable a button for the duration (e.g. the manual Predict Demand button)
+// need it on every exit path, not just the happy one.
+function startRebalanceMove(zoneName, onDone) {
+  const zone = ZONES.find(z => z.name === zoneName);
+  if (!zone) { if (onDone) onDone(); return; }
+
+  let bestId = null, bestDist = Infinity;
+  vehicleStates.forEach((state, id) => {
+    if (state.busy) return;
+    const marker = vehicleMarkers.get(id);
+    if (!marker) return;
+    const pos = marker.getLatLng();
+    const d = haversineMeters(pos.lat, pos.lng, zone.lat, zone.lon);
+    if (d < bestDist) { bestDist = d; bestId = id; }
+  });
+  if (bestId === null) {
+    console.log(`[rebalance-check] trigger fired for ${zoneName} but no idle vehicle is available -- skipped`);
+    if (onDone) onDone();
+    return;
+  }
+
+  rebalanceInFlight = true;
+  const angle = Math.random() * 360;
+  const r = randomBetween(30, 60);
+  const [lat, lon] = destinationPoint(zone.lat, zone.lon, angle, r);
+  const durationMs = Math.round(randomBetween(REBALANCE_TRIP_MS_RANGE[0], REBALANCE_TRIP_MS_RANGE[1]));
+  logEvent(
+    `Vehicle ${bestId} dispatched toward <strong>${zoneName}</strong>`,
+    // Anchored on the destination zone, not the vehicle -- see the note
+    // on the disruption reroute log entry for why.
+    'rebalance', 'dispatch', { type: 'zone', zoneId: zone.zone_id, color: '#4f9dff' }
+  );
+  console.log(`[rebalance-check] dispatching vehicle ${bestId} to ${zoneName}, ETA ${Math.round(durationMs / 1000)}s`);
+  driveVehicleTo(bestId, lat, lon, durationMs, () => {
+    rebalanceInFlight = false;
+    if (onDone) onDone();
+  });
+}
+
+// Manual counterpart to the hourly auto-trigger above -- lets a live demo
+// fire the same demand -> dispatch flow on command instead of waiting on
+// the real-hour comparison. Reuses startRebalanceMove so both paths always
+// pick vehicles and log events identically; only the trigger differs.
+async function predictDemandNow() {
+  if (rebalanceInFlight || disruptionInFlight) return;
+  predictBtn.disabled = true;
+  try {
+    const res = await fetch(`${API_BASE}/predictions`);
+    if (!res.ok) throw new Error(`GET /predictions failed: HTTP ${res.status}`);
+    const data = await res.json();
+    updateZoneDemandCircles(data);
+    const topZoneName = Object.keys(data).reduce((a, b) => (data[a] >= data[b] ? a : b));
+    const score = data[topZoneName];
+    const zone = ZONES.find(z => z.name === topZoneName);
+    showToast(`Demand rising in ${topZoneName}`, 'demand');
+    logEvent(
+      `Demand predicted to rise in <strong>${topZoneName}</strong> (${Math.round(score)} rides/hr)`,
+      'rebalance', 'demandRise', zone ? { type: 'zone', zoneId: zone.zone_id, color: '#E8590C' } : null
+    );
+    startRebalanceMove(topZoneName, () => { predictBtn.disabled = false; });
+  } catch (err) {
+    console.error(err);
+    alert(`Predicting demand failed: ${err.message}`);
+    predictBtn.disabled = false;
+  }
+}
+predictBtn.addEventListener('click', predictDemandNow);
+
+async function pollPredictions() {
+  try {
+    const res = await fetch(`${API_BASE}/predictions`);
+    if (!res.ok) throw new Error(`GET /predictions failed: HTTP ${res.status}`);
+    const data = await res.json();
+    updateZoneDemandCircles(data);
+    const topZone = Object.keys(data).reduce((a, b) => (data[a] >= data[b] ? a : b));
+    lastPollTop = { zone: topZone, score: data[topZone] };
+    console.log(
+      `[predictions] top=${topZone} (${data[topZone].toFixed(1)})`,
+      Object.fromEntries(Object.entries(data).map(([z, v]) => [z, v.toFixed(1)]))
+    );
+    await checkHourlyDemandTrend(data);
+  } catch (err) {
+    console.error('predictions poll failed', err);
+  }
+}
+
+(async () => {
+  try {
+    await loadZones();
+    await loadFleet();
+  } catch (err) {
+    console.error(err);
+    alert(`Loading the map failed: ${err.message}`);
+  }
+  pollPredictions();
+  setInterval(pollPredictions, PREDICTIONS_POLL_MS);
+
+  // Debug aid: if rebalancing has never fired a minute in, surface why.
+  setTimeout(() => {
+    if (rebalanceEventCount === 0) {
+      console.warn(
+        '[rebalance-check] No rebalancing has fired after 60s.',
+        lastPollTop
+          ? `Last poll's top zone: ${lastPollTop.zone} (${lastPollTop.score.toFixed(1)}). ` +
+            'This only changes once per real hour vs. the previous hour -- see [rebalance-check] logs above for the hour-over-hour comparison.'
+          : 'No successful /predictions poll recorded yet either -- check network requests.'
+      );
+    }
+  }, REBALANCE_WATCHDOG_MS);
+})();
+</script>
+</body>
+</html>

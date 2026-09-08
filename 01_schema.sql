@@ -1,0 +1,40 @@
+-- Convoy - schema
+-- Run against a fresh Exasol Personal Local / SaaS instance.
+-- Note: avoid reserved words as bare column names (TIMESTAMP, OPEN, etc).
+
+CREATE SCHEMA IF NOT EXISTS CONVOY;
+OPEN SCHEMA CONVOY;
+
+CREATE OR REPLACE TABLE CONVOY.VEHICLES (
+    VEHICLE_ID       INT             NOT NULL,
+    LAT              DOUBLE          NOT NULL,
+    LON              DOUBLE          NOT NULL,
+    STATUS           VARCHAR(20)     DEFAULT 'ACTIVE',
+    LAST_UPDATED_AT  TIMESTAMP       DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (VEHICLE_ID)
+);
+
+CREATE OR REPLACE TABLE CONVOY.ZONES (
+    ZONE_ID          INT             NOT NULL,
+    ZONE_NAME        VARCHAR(60),
+    CENTER_LAT       DOUBLE          NOT NULL,
+    CENTER_LON       DOUBLE          NOT NULL,
+    DEMAND_SCORE     DOUBLE          DEFAULT 0,
+    PRIMARY KEY (ZONE_ID)
+);
+
+CREATE OR REPLACE TABLE CONVOY.DISRUPTIONS (
+    DISRUPTION_ID    INT IDENTITY,
+    ZONE_ID          INT,
+    DISRUPTION_TYPE  VARCHAR(30),
+    CREATED_AT       TIMESTAMP       DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE OR REPLACE TABLE CONVOY.ASSIGNMENTS (
+    RUN_ID           VARCHAR(40)     NOT NULL,
+    VEHICLE_ID       INT             NOT NULL,
+    ASSIGNED_ZONE_ID INT,
+    NEW_LAT          DOUBLE,
+    NEW_LON          DOUBLE,
+    COMPUTED_AT      TIMESTAMP       DEFAULT CURRENT_TIMESTAMP
+);

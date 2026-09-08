@@ -1,0 +1,5 @@
+pandas
+pyarrow
+xgboost
+scikit-learn
+requests

@@ -1,0 +1,7 @@
+pyexasol
+fastapi
+uvicorn[standard]
+pydantic
+xgboost
+pandas
+scikit-learn

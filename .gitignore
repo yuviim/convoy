@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+
+# Scratch area for external repos/artifacts cloned or built while wiring
+# the Exasol MongoDB Virtual Schema connector -- not part of Convoy itself.
+build/
+
+# Downloaded NYC TLC trip data used to train the demand model; large and
+# reproducible via ml/train_demand_model.py, not checked in.
+ml/data/
