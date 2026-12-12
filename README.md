@@ -6,6 +6,10 @@ Closing a road triggers a real in-database re-optimization UDF; a trained
 demand model predicts ride demand per zone and drives proactive rebalancing;
 live vehicle telematics come from MongoDB through an Exasol Virtual Schema.
 
+## How this was built
+
+I built this with Claude Code as a pair programmer. The architecture, the design decisions and the trade-offs described here are my own, and I can walk through any part of the code.
+
 ## Architecture
 
 - **Exasol Personal** (local, no cloud account, no BucketFS) — the database
